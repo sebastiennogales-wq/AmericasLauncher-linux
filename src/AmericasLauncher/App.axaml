@@ -4,5 +4,6 @@
              RequestedThemeVariant="Dark">
     <Application.Styles>
         <FluentTheme />
+        <StyleInclude Source="avares://AmericasLauncher/Styles/LauncherStyles.axaml" />
     </Application.Styles>
 </Application>

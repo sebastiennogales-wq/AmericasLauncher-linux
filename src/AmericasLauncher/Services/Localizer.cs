@@ -3,11 +3,13 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Documents;
-using System.Windows.Media;
-using System.Windows.Threading;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Documents;
+using Avalonia.Controls.Primitives;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace AmericasLauncher.Services;
 
@@ -153,6 +155,10 @@ public static partial class Localizer
     private static readonly ConditionalWeakTable<object, Entry> Entries = new();
     private static DispatcherTimer? _timer;
 
+    /// <summary>The open windows of the desktop application.</summary>
+    private static IEnumerable<Window> OpenWindows =>
+        (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.Windows ?? Enumerable.Empty<Window>();
+
     /// <summary>Sets the language and updates every open window. Russian keeps a timer running for text that code sets later.</summary>
     public static void SetLanguage(string language)
     {
@@ -161,9 +167,7 @@ public static partial class Localizer
         ApplyAll();
         if (Translating)
         {
-            _timer ??= new DispatcherTimer(DispatcherPriority.Background, Application.Current.Dispatcher) { Interval = TimeSpan.FromMilliseconds(300) };
-            _timer.Tick -= OnTick;
-            _timer.Tick += OnTick;
+            _timer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(300), DispatcherPriority.Background, OnTick);
             _timer.Start();
         }
         else
@@ -176,35 +180,32 @@ public static partial class Localizer
 
     public static void ApplyAll()
     {
-        if (Application.Current == null) return;
-        foreach (Window window in Application.Current.Windows)
+        foreach (var window in OpenWindows.ToList())
             Apply(window);
     }
 
     /// <summary>Translates (or, in English, restores) the text under <paramref name="root"/>.</summary>
-    public static void Apply(DependencyObject root)
+    public static void Apply(Visual root)
     {
-        try { Walk(root, new HashSet<DependencyObject>()); }
+        try { Walk(root, new HashSet<object>()); }
         catch { /* the interface must never break over a translation */ }
     }
 
-    private static void Walk(DependencyObject d, HashSet<DependencyObject> seen)
+    private static void Walk(Visual d, HashSet<object> seen)
     {
         if (!seen.Add(d)) return;
         Handle(d);
-        foreach (var child in LogicalTreeHelper.GetChildren(d))
-            if (child is DependencyObject c) Walk(c, seen);
-        if (d is Visual or System.Windows.Media.Media3D.Visual3D)
-        {
-            var n = VisualTreeHelper.GetChildrenCount(d);
-            for (var i = 0; i < n; i++) Walk(VisualTreeHelper.GetChild(d, i), seen);
-        }
+        foreach (var child in d.GetVisualChildren())
+            Walk(child, seen);
+        if (d is ILogical logical)
+            foreach (var child in logical.LogicalChildren.OfType<Visual>())
+                Walk(child, seen);
     }
 
-    private static void Handle(DependencyObject d)
+    private static void Handle(Visual d)
     {
         // Text set by code or binding is set with SetCurrentValue, so a binding stays in place.
-        if (d is TextBlock tb && tb.ReadLocalValue(TextBlock.TextProperty) != DependencyProperty.UnsetValue)
+        if (d is TextBlock tb && tb.IsSet(TextBlock.TextProperty))
         {
             var t = Next(tb, 0, tb.Text);
             if (t != null) tb.SetCurrentValue(TextBlock.TextProperty, t);
@@ -231,10 +232,10 @@ public static partial class Localizer
             var t = Next(w, 4, w.Title);
             if (t != null) w.SetCurrentValue(Window.TitleProperty, t);
         }
-        if (d is FrameworkElement fe && fe.ToolTip is string tip)
+        if (d is Control fe && ToolTip.GetTip(fe) is string tip)
         {
             var t = Next(fe, 2, tip);
-            if (t != null) fe.SetCurrentValue(FrameworkElement.ToolTipProperty, t);
+            if (t != null) fe.SetCurrentValue(ToolTip.TipProperty, t);
         }
     }
 
@@ -295,12 +296,59 @@ public static partial class Localizer
     }
 }
 
-/// <summary>MessageBox with the text and title in the launcher language.</summary>
+public enum MessageBoxButton { OK, OKCancel, YesNo, YesNoCancel }
+
+public enum MessageBoxResult { None, OK, Cancel, Yes, No }
+
+public enum MessageBoxImage { None, Information, Warning, Error, Question }
+
+/// <summary>A small message dialog with the text and title in the launcher language (Avalonia has no MessageBox).</summary>
 public static class LocBox
 {
-    public static MessageBoxResult Show(string text, string caption, MessageBoxButton button, MessageBoxImage icon) =>
-        MessageBox.Show(Localizer.T(text), Localizer.T(caption), button, icon);
+    public static Task<MessageBoxResult> Show(string text, string caption, MessageBoxButton button, MessageBoxImage icon) =>
+        Show(Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime d ? d.MainWindow : null,
+            text, caption, button, icon);
 
-    public static MessageBoxResult Show(Window owner, string text, string caption, MessageBoxButton button, MessageBoxImage icon) =>
-        MessageBox.Show(owner, Localizer.T(text), Localizer.T(caption), button, icon);
+    public static Task<MessageBoxResult> Show(Window? owner, string text, string caption, MessageBoxButton button, MessageBoxImage icon)
+    {
+        var tcs = new TaskCompletionSource<MessageBoxResult>();
+        var window = new Window
+        {
+            Title = Localizer.T(caption),
+            SizeToContent = SizeToContent.WidthAndHeight,
+            CanResize = false,
+            MinWidth = 360,
+            MaxWidth = 640,
+            WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+        };
+
+        var buttons = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(0, 16, 0, 0) };
+        void Add(string label, MessageBoxResult result, bool isDefault = false)
+        {
+            var b = new Button { Content = Localizer.T(label), MinWidth = 90, IsDefault = isDefault };
+            b.Click += (_, _) => { window.Close(); tcs.TrySetResult(result); };
+            buttons.Children.Add(b);
+        }
+        switch (button)
+        {
+            case MessageBoxButton.OK: Add("OK", MessageBoxResult.OK, true); break;
+            case MessageBoxButton.OKCancel: Add("OK", MessageBoxResult.OK, true); Add("Cancel", MessageBoxResult.Cancel); break;
+            case MessageBoxButton.YesNo: Add("Yes", MessageBoxResult.Yes, true); Add("No", MessageBoxResult.No); break;
+            default: Add("Yes", MessageBoxResult.Yes, true); Add("No", MessageBoxResult.No); Add("Cancel", MessageBoxResult.Cancel); break;
+        }
+
+        window.Content = new StackPanel
+        {
+            Margin = new Thickness(20),
+            Children =
+            {
+                new TextBlock { Text = Localizer.T(text), TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+                buttons,
+            },
+        };
+        window.Closed += (_, _) => tcs.TrySetResult(MessageBoxResult.None);
+
+        if (owner != null) window.Show(owner); else window.Show();
+        return tcs.Task;
+    }
 }
